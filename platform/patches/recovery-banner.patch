@@ -1,0 +1,41 @@
+--- a/shell/ash.c
++++ b/shell/ash.c
+@@ -9770,13 +9770,21 @@
+ 		static smallint did_banner;
+ 
+ 		if (!did_banner) {
+-			/* note: ash and hush share this string */
+-			out1fmt("\n\n%s %s\n"
++			struct utsname kernel;
++			const char *banner = "Pulse Recovery";
++
++			if (uname(&kernel) == 0) {
++				if (is_suffixed_with(kernel.release, "-pulse-r3-amd64"))
++					banner = "Pulse R3 Recovery";
++				else if (is_suffixed_with(kernel.release, "-pulse-r2-amd64"))
++					banner = "Pulse R2 Recovery";
++				else if (is_suffixed_with(kernel.release, "-pulse-v1-amd64")
++				      || is_suffixed_with(kernel.release, "-pulse-v1-full-amd64"))
++					banner = "Pulse V1 Recovery";
++			}
++			out1fmt("\n\n%s\n"
+ 				IF_ASH_HELP("Enter 'help' for a list of built-in commands.\n")
+-				"\n",
+-				bb_banner,
+-				"built-in shell (ash)"
+-			);
++				"\n", banner);
+ 			did_banner = 1;
+ 		}
+ #endif
+--- a/libbb/messages.c
++++ b/libbb/messages.c
+@@ -14,7 +14,7 @@
+ #define BB_EXTRA_VERSION " ("BB_BUILD_TAG")"
+ #endif
+ 
+-const char bb_banner[] ALIGN1 = "BusyBox v" BB_VER BB_EXTRA_VERSION;
++const char bb_banner[] ALIGN1 = "BusyBox v" BB_VER " (Pulse Recovery)";
+ 
+ 
+ const char bb_msg_memory_exhausted[] ALIGN1 = "out of memory";

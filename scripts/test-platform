@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -euo pipefail
+repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
+pulse="$repo/platform/pulsectl"
+temp=$(mktemp -d)
+trap 'rm -rf -- "$temp"' EXIT
+for cmd in audit hardware files; do
+    "$pulse" "$cmd" | /usr/bin/python3 -c \
+        'import json,sys; result=json.load(sys.stdin); assert result["schema"]==1 and result["data"]'
+    echo "PASS platform $cmd report"
+done
+
+cd -- "$temp"
+openssl genpkey -algorithm ED25519 -out private.pem
+openssl pkey -in private.pem -pubout -out public.pem
+cat >app <<'EOF'
+#!/usr/bin/python3
+from pathlib import Path
+import os
+import socket
+
+status = dict(line.split(":\t", 1) for line in Path("/proc/self/status").read_text().splitlines()
+              if ":\t" in line)
+assert status["Seccomp"] == "2"
+assert status["NoNewPrivs"] == "1"
+assert int(status["CapEff"], 16) == 0
+assert not Path("/etc/shadow").exists()
+assert not Path("/sys/class").exists()
+assert list(socket.if_nameindex()) == [(1, "lo")]
+assert os.getcwd() == "/tmp"
+Path("write-check").write_text("pass")
+print("PULSE_GUARD_PASS")
+EOF
+sha=$(sha256sum app | cut -d' ' -f1)
+printf '{"schema":1,"app_id":"test.pulse","sha256":"%s"}\n' "$sha" >manifest.json
+openssl pkeyutl -sign -inkey private.pem -rawin -in manifest.json -out manifest.sig
+guard=("$pulse" guard --manifest manifest.json --signature manifest.sig --trust-key public.pem)
+"${guard[@]}" -- app | grep -Fx PULSE_GUARD_PASS
+ln -s public.pem trusted-key.pem
+"$pulse" guard --manifest manifest.json --signature manifest.sig --trust-key trusted-key.pem \
+    -- app | grep -Fx PULSE_GUARD_PASS
+mkfifo non-regular-input
+ln -s app app-link
+for bad_program in non-regular-input app-link; do
+    status=0
+    timeout 3 "${guard[@]}" -- "$bad_program" >run.log 2>&1 || status=$?
+    [[ "$status" -eq 1 ]]
+    grep -F "Expected a regular file: $bad_program" run.log
+done
+status=0
+timeout 3 "$pulse" guard --manifest non-regular-input --signature manifest.sig \
+    --trust-key public.pem -- app >run.log 2>&1 || status=$?
+[[ "$status" -eq 1 ]]
+grep -F 'Expected a regular file: non-regular-input' run.log
+echo 'PASS app and manifest require regular files, and trust-key symlinks remain supported'
+printf '\n# modified\n' >>app
+if "${guard[@]}" -- app >run.log 2>&1; then
+    echo "Modified application unexpectedly launched" >&2
+    exit 1
+fi
+grep -F 'application program digest' run.log -i
+printf ' ' >>manifest.json
+if "${guard[@]}" -- app >run.log 2>&1; then
+    echo "Modified manifest unexpectedly accepted" >&2
+    exit 1
+fi
+grep -F 'signature verification failed' run.log
+echo 'PASS changed app and modified manifest were denied'

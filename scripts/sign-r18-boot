@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+if [[ $# != 4 ]]; then
+    printf 'Usage: %s INPUT_EFI OWNER_CERT_PEM OWNER_KEY_PEM OUTPUT_EFI\n' "$0" >&2
+    exit 2
+fi
+
+for tool in objdump openssl sbsign sbverify; do
+    command -v "$tool" >/dev/null || {
+        printf 'Required signing tool is unavailable: %s\n' "$tool" >&2
+        exit 1
+    }
+done
+
+image=$(realpath -e -- "$1")
+cert=$(realpath -e -- "$2")
+key=$(realpath -e -- "$3")
+for file in "$image" "$cert" "$key"; do
+    if [[ ! -f "$file" || ! -r "$file" ]]; then
+        printf 'Expected a readable regular file: %s\n' "$file" >&2
+        exit 1
+    fi
+done
+
+name=${4##*/}
+if [[ -z "$name" || "$name" == . || "$name" == .. ]]; then
+    printf 'OUTPUT_EFI must name a file in an existing directory.\n' >&2
+    exit 2
+fi
+directory=$(realpath -e -- "$(dirname -- "$4")")
+output="$directory/$name"
+if [[ -e "$output" || -L "$output" ]]; then
+    printf 'Output already exists: %s\n' "$output" >&2
+    exit 1
+fi
+
+work=$(mktemp -d -- "$directory/.pulse-sign.XXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+cp -- "$image" "$work/input.efi"
+cp -- "$cert" "$work/owner.pem"
+LC_ALL=C objdump -f -p -- "$work/input.efi" >"$work/pe.txt"
+if ! awk '
+    /file format pei-x86-64$/ { amd64 = 1 }
+    $1 == "Magic" && $2 == "020b" { pe32plus = 1 }
+    $1 == "Subsystem" && $2 == "0000000a" { efi = 1 }
+    $1 == "Entry" && $2 == 4 && $3 ~ /^0+$/ && $4 ~ /^0+$/ &&
+        $5 == "Security" && $6 == "Directory" { unsigned = 1 }
+    END { exit !(amd64 && pe32plus && efi && unsigned) }
+' "$work/pe.txt"; then
+    printf 'Expected an unsigned amd64 PE32+ EFI application with an empty security directory.\n' >&2
+    exit 1
+fi
+
+openssl verify -trusted "$work/owner.pem" -partial_chain "$work/owner.pem" >/dev/null
+openssl x509 -in "$work/owner.pem" -pubkey -noout |
+    openssl pkey -pubin -pubout -outform DER >"$work/cert.pub"
+openssl rsa -in "$key" -pubout -outform DER >"$work/key.pub" 2>/dev/null || {
+    printf 'Could not read the owner RSA private key.\n' >&2
+    exit 1
+}
+if ! cmp -s "$work/cert.pub" "$work/key.pub"; then
+    printf 'The owner certificate and private key do not match.\n' >&2
+    exit 1
+fi
+
+sbsign --key "$key" --cert "$work/owner.pem" --output "$work/signed.efi" "$work/input.efi"
+sbverify --cert "$work/owner.pem" "$work/signed.efi"
+chmod 0644 "$work/signed.efi"
+# A same-directory hard link publishes only the verified file and fails if the path was taken.
+ln -T -- "$work/signed.efi" "$output"
+openssl x509 -in "$work/owner.pem" -noout -fingerprint -sha256
+sha256sum -- "$output"

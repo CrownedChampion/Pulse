@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Check R3 configuration and optional package-level driver parity with R2."""
+import argparse
+import hashlib
+from pathlib import Path
+import runpy
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+REFERENCE = "453e7685640e4942dfb0fd7218980f734151cf5f7d9c2928048226d65a574579"
+RELEASE = "6.12.122-pulse-r3-amd64"
+EXTRA = set("""asus_rog_ryujin ath10k_sdio btmtksdio dptf_power gigabyte_waterforce
+lenovo_ec_sensors lenovo_wmi_camera mt76_sdio mt7921s nzxt_kraken2 nzxt_kraken3 nzxt_smart2""".split())
+
+
+def enabled(config):
+    return {k: v for k, v in (line.split("=", 1) for line in config.read_text().splitlines()
+                             if line.startswith("CONFIG_")) if v in ("m", "y")}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--config", type=Path, default=ROOT / "config/pulse.config")
+    ap.add_argument("--r2", type=Path)
+    ap.add_argument("--r3", type=Path)
+    args = ap.parse_args()
+    a, b = enabled(ROOT / "config/r2.config"), enabled(args.config)
+    lost = {k for k, v in a.items() if b.get(k) != v}
+    if lost:
+        sys.exit(f"R2 options changed or removed: {sorted(lost)}")
+    required = enabled(ROOT / "config/pulse.config")
+    if not required.items() <= b.items():
+        sys.exit(f"Missing R3 settings: {sorted(required.items()-b.items())}")
+    print(f"Retained all {len(a)} enabled R2 options. Added {len(b)-len(a)}.")
+    if bool(args.r2) != bool(args.r3):
+        ap.error("Pass both --r2 and --r3 image packages for driver comparison.")
+    if not args.r2:
+        return
+    with args.r2.open("rb") as fp:
+        if hashlib.file_digest(fp, "sha256").hexdigest() != REFERENCE:
+            sys.exit("Incorrect R2 reference package.")
+    parity = runpy.run_path(str(ROOT / "scripts/check-r18-parity"))
+    original, _ = parity["package_inventory"](args.r2)
+    candidate, digest = parity["package_inventory"](args.r3)
+    if candidate.release != RELEASE:
+        sys.exit("Incorrect R3 release.")
+    early = {n.strip() for n in (ROOT / "platform/r18-early-modules").read_text().splitlines()
+             if n.strip() and not n.strip().startswith("#")}
+    ok = parity["module_parity"](original, candidate, {"known_early_module_subset": early})
+    if not parity["require_coverage"]("New drivers", EXTRA, candidate.loadable) or not ok:
+        sys.exit("Driver check failed.")
+    print("Added", ", ".join(sorted(candidate.loadable - original.loadable)))
+    print("Kernel SHA-256", digest)
+
+
+if __name__ == "__main__":
+    main()

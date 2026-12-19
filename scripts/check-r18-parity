@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""Check package and installed boot coverage against the R18 sequence 32 baseline."""
+
+import argparse
+from dataclasses import dataclass
+import hashlib
+import json
+from pathlib import Path, PurePosixPath
+import re
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+
+EVIDENCE = Path(__file__).resolve().parents[1] / "tests/r18-seq32-reference.json"
+MODULE_SUFFIX = re.compile(r"\.ko(?:\.(?:xz|zst|gz))?$")
+DEP_INDEXES = {
+    "modules.alias", "modules.alias.bin", "modules.builtin", "modules.builtin.alias.bin",
+    "modules.builtin.bin", "modules.builtin.modinfo", "modules.dep", "modules.dep.bin",
+    "modules.devname", "modules.order", "modules.softdep", "modules.symbols",
+    "modules.symbols.bin", "modules.weakdep",
+}
+
+
+@dataclass
+class Modules:
+    release: str
+    loadable: set[str]
+    builtin: set[str]
+
+
+@dataclass
+class Early:
+    paths: set[str]
+    firmware: set[str]
+    indexes: set[str]
+
+
+def module_names(paths):
+    return {MODULE_SUFFIX.sub("", PurePosixPath(path).name).replace("-", "_")
+            for path in paths if MODULE_SUFFIX.search(PurePosixPath(path).name)}
+
+
+def normalized_path(name):
+    return name.removeprefix("./").lstrip("/").removeprefix("usr/")
+
+
+def sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def package_inventory(path):
+    value = subprocess.check_output(["dpkg-deb", "-f", str(path), "Package"], text=True).strip()
+    if not value.startswith("linux-image-"):
+        raise ValueError(f"Expected a kernel image package: {path}")
+    release = value.removeprefix("linux-image-")
+    prefix = f"lib/modules/{release}/"
+    module_paths = []
+    builtin_paths = None
+    image_digest = None
+    with subprocess.Popen(["dpkg-deb", "--fsys-tarfile", str(path)], stdout=subprocess.PIPE) as proc:
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as archive:
+            for entry in archive:
+                name = normalized_path(entry.name)
+                if name == f"boot/vmlinuz-{release}" and entry.isfile():
+                    image_digest = hashlib.file_digest(archive.extractfile(entry), "sha256").hexdigest()
+                elif name == prefix + "modules.builtin" and entry.isfile():
+                    builtin_paths = archive.extractfile(entry).read().decode().splitlines()
+                elif name.startswith(prefix) and entry.isfile():
+                    module_paths.append(name)
+        if proc.wait():
+            raise ValueError(f"Could not read package archive: {path}")
+    if builtin_paths is None or image_digest is None or not module_paths:
+        raise ValueError(f"Package does not contain the image and module tree for {release}: {path}")
+    return Modules(release, module_names(module_paths), module_names(builtin_paths)), image_digest
+
+
+def installed_inventory(tree):
+    builtin = (tree / "modules.builtin").read_text().splitlines()
+    paths = (str(path.relative_to(tree)) for path in tree.rglob("*.ko*") if path.is_file())
+    return Modules(tree.name, module_names(paths), module_names(builtin))
+
+
+def early_inventory(initrd, release):
+    listing = subprocess.check_output(["lsinitramfs", str(initrd.resolve())], text=True).splitlines()
+    files = {normalized_path(path) for path in listing}
+    prefix = f"lib/modules/{release}/"
+    drivers = {path for path in files if MODULE_SUFFIX.search(path)}
+    wrong_release = {path for path in drivers if not path.startswith(prefix)}
+    if wrong_release:
+        raise ValueError(f"Non-{release} driver paths in {initrd}: {', '.join(sorted(wrong_release)[:8])}")
+    paths = {path.removeprefix(prefix) for path in drivers}
+    firmware = {path for path in files if path.startswith("lib/firmware/")}
+    indexes = {path.removeprefix(prefix) for path in files if path.startswith(prefix)
+               and path.removeprefix(prefix) in DEP_INDEXES}
+    return Early(paths, firmware, indexes)
+
+
+def kernel_release(path):
+    with path.open("rb") as stream:
+        header = stream.read(0x210)
+        if len(header) != 0x210 or header[0x202:0x206] != b"HdrS":
+            raise ValueError(f"Expected an amd64 Linux boot image: {path}")
+        offset = struct.unpack_from("<H", header, 0x20e)[0]
+        stream.seek(0x200 + offset)
+        banner = stream.read(512).split(b"\0", 1)[0].split(b" ", 1)[0]
+    return banner.decode("ascii")
+
+
+def assert_reference(modules, image_digest, evidence):
+    if modules.release != evidence["kernel_release"] or image_digest != evidence["kernel_sha256"]:
+        raise ValueError("Reference release or image hash differs from the R18 sequence 32 report")
+    if len(modules.loadable | modules.builtin) != evidence["total_module_count"]:
+        raise ValueError("Reference module count differs from the R18 sequence 32 report")
+    groups = (("loadable", modules.loadable), ("builtin", modules.builtin))
+    inventory = "".join(f"{kind} {name}\n" for kind, names in groups for name in sorted(names))
+    if hashlib.sha256(inventory.encode()).hexdigest() != evidence["module_inventory_sha256"]:
+        raise ValueError("Reference module names differ from the pinned Debian image package")
+
+
+def require_coverage(label, required, available):
+    missing = required - available
+    print(f"{label}: {len(required) - len(missing)}/{len(required)} present")
+    if missing:
+        example = ", ".join(sorted(missing)[:20])
+        print(f"Missing {len(missing)} for {label}: {example}", file=sys.stderr)
+    return not missing
+
+
+def module_parity(reference, candidate, evidence):
+    checks = [
+        require_coverage("Loadable module coverage", reference.loadable, candidate.loadable),
+        require_coverage("Built-in module coverage", reference.builtin, candidate.builtin),
+        require_coverage("Known early-driver subset", set(evidence["known_early_module_subset"]),
+                         candidate.loadable),
+    ]
+    return all(checks)
+
+
+def package_check(args, evidence):
+    if sha256(args.reference_deb) != evidence["debian_image_deb_sha256"]:
+        raise ValueError("Reference package hash differs from the pinned Debian image package")
+    reference, image_digest = package_inventory(args.reference_deb)
+    assert_reference(reference, image_digest, evidence)
+    candidate, _ = package_inventory(args.candidate_deb)
+    print(f"Reference: {reference.release}\nCandidate: {candidate.release}")
+    if not module_parity(reference, candidate, evidence):
+        return 1
+    print("PASS package coverage. Run the boot check on the signed deployment payload.")
+    return 0
+
+
+def check_hard_dependencies(tree, early):
+    key = lambda path: MODULE_SUFFIX.sub(".ko", path)
+    dependencies = {}
+    for line in (tree / "modules.dep").read_text().splitlines():
+        name, separator, entries = line.partition(":")
+        if separator:
+            dependencies[key(name)] = {key(item) for item in entries.split()}
+    present = {key(path) for path in early.paths}
+    undeclared = present - dependencies.keys()
+    missing = set().union(*(dependencies[path] for path in present & dependencies.keys())) - present
+    if undeclared:
+        print(f"Initrd drivers absent from installed modules.dep: {', '.join(sorted(undeclared)[:20])}",
+              file=sys.stderr)
+    if missing:
+        print(f"Initrd missing declared hard dependencies: {', '.join(sorted(missing)[:20])}",
+              file=sys.stderr)
+    if not undeclared and not missing:
+        print(f"Initrd hard dependencies: complete for {len(present)} drivers")
+    return not undeclared and not missing
+
+
+def compare_boot_payload(args, evidence, reference, candidate, kernel, initrd):
+    if kernel_release(kernel) != candidate.release:
+        raise ValueError("Candidate kernel release does not match its installed module directory")
+    previous = early_inventory(args.reference_initrd, reference.release)
+    early = early_inventory(initrd, candidate.release)
+    previous_names = module_names(previous.paths)
+    known_names = set(evidence["known_early_module_subset"])
+    if len(previous_names) != evidence["early_loadable_count"] or not known_names <= previous_names:
+        raise ValueError("Reference initrd inventory does not match sequence 32 count and known early subset")
+    if not previous_names <= reference.loadable:
+        raise ValueError("Reference initrd contains drivers absent from the installed reference module tree")
+
+    checks = [
+        module_parity(reference, candidate, evidence),
+        require_coverage("Sequence 32 initrd drivers", previous_names, module_names(early.paths)),
+        require_coverage("Sequence 32 early firmware paths", previous.firmware, early.firmware),
+        require_coverage("Sequence 32 early module indexes", previous.indexes, early.indexes),
+        check_hard_dependencies(args.candidate_modules, early),
+    ]
+    print(f"Reference initrd SHA-256: {sha256(args.reference_initrd)}")
+    print(f"Candidate kernel SHA-256: {sha256(kernel)}")
+    print(f"Candidate initrd SHA-256: {sha256(initrd)}")
+    if not all(checks):
+        return 1
+    print("PASS installed module coverage, verified PE signature, and early boot inventory.")
+    return 0
+
+
+def boot_check(args, evidence):
+    reference = installed_inventory(args.reference_modules)
+    candidate = installed_inventory(args.candidate_modules)
+    assert_reference(reference, sha256(args.reference_kernel), evidence)
+    if kernel_release(args.reference_kernel) != reference.release:
+        raise ValueError("Reference image does not match the installed reference module directory")
+    if args.candidate_uki:
+        uki = args.candidate_uki.resolve()
+        subprocess.run(["sbverify", "--cert", str(args.trusted_cert), str(uki)], check=True)
+        print(f"Candidate UKI SHA-256: {sha256(uki)}")
+        with tempfile.TemporaryDirectory(prefix="pulse-r18-uki-") as temporary:
+            root = Path(temporary)
+            kernel = root / "vmlinuz"
+            initrd = root / "initrd"
+            # objcopy needs its own output or it can rewrite the input in place.
+            subprocess.run(
+                ["objcopy", "--dump-section", f".linux={kernel}", "--dump-section", f".initrd={initrd}",
+                 str(uki), str(root / "copy.efi")],
+                check=True,
+            )
+            return compare_boot_payload(args, evidence, reference, candidate, kernel, initrd)
+
+    kernel, initrd = args.candidate_kernel, args.candidate_initrd
+    subprocess.run(["sbverify", "--cert", str(args.trusted_cert), str(kernel.resolve())], check=True)
+    print("PE verification covers the kernel. Verify the separately supplied initrd through the deployment trust chain.")
+    return compare_boot_payload(args, evidence, reference, candidate, kernel, initrd)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    package = commands.add_parser("package", help="Verify a kernel image package before deployment.")
+    package.add_argument("reference_deb", type=Path)
+    package.add_argument("candidate_deb", type=Path)
+    boot = commands.add_parser("boot", help="Verify the final signed deployment files and installed inventories.")
+    for option in ("reference-modules", "candidate-modules", "reference-kernel", "reference-initrd", "trusted-cert"):
+        boot.add_argument(f"--{option}", type=Path, required=True)
+    candidate = boot.add_mutually_exclusive_group(required=True)
+    candidate.add_argument("--candidate-uki", type=Path, help="Final signed UKI with embedded kernel and initrd.")
+    candidate.add_argument("--candidate-kernel", type=Path, help="Final signed PE kernel with a separate initrd.")
+    boot.add_argument("--candidate-initrd", type=Path, help="Required with --candidate-kernel.")
+    args = parser.parse_args()
+    if args.command == "boot" and bool(args.candidate_initrd) != bool(args.candidate_kernel):
+        boot.error("--candidate-initrd is required with --candidate-kernel and is read from --candidate-uki otherwise")
+    try:
+        evidence = json.loads(EVIDENCE.read_text())
+        return (package_check if args.command == "package" else boot_check)(args, evidence)
+    except (OSError, subprocess.CalledProcessError, ValueError, tarfile.TarError) as error:
+        print(f"Pulse R18 check failed: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

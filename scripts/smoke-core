@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Test an uninstalled x86-64 image with disposable RAM and no network or disks.
+set -euo pipefail
+test "$#" = 2 || { echo "Usage: $0 BZIMAGE LOG"; exit 2; }
+root=$(cd "$(dirname "$0")/.." && pwd)
+image=$(realpath "$1")
+report=$(realpath -m "$2")
+temp=$(mktemp -d)
+trap 'rm -rf -- "$temp"' EXIT
+fs="$temp/guest"
+mkdir -p "$fs"/{bin,dev,sys,proc,cgroup}
+install -m755 "${BUSYBOX:-/usr/bin/busybox}" "$fs/bin/busybox"
+if readelf -l "$fs/bin/busybox" | grep 'Requesting program interpreter'; then
+    echo "Set BUSYBOX to a static build" >&2
+    exit 2
+fi
+for part in platform/pulse-exec tests/clamp-probe; do
+    "${CC:-cc}" -Wall -Wextra -Werror -O2 -static -o "$fs/bin/${part##*/}" "$root/$part.c"
+done
+cat > "$fs/init" <<'EOF'
+#!/bin/busybox sh
+set -e
+export PATH=/bin
+busybox mount -t devtmpfs devtmpfs /dev
+busybox mount -t proc proc /proc
+busybox mount -t sysfs sysfs /sys
+busybox mount -t cgroup2 cgroup2 /cgroup
+echo "PULSE_RELEASE $(busybox uname -r)"
+echo "PULSE_EFFICIENT $(busybox cat /sys/module/workqueue/parameters/power_efficient)"
+echo "PULSE_IDLE $(busybox cat /sys/devices/system/cpu/cpuidle/available_governors || true)"
+busybox grep -qw cpu /cgroup/cgroup.controllers
+case "$(busybox uname -r)" in
+    *-pulse-r3-amd64)
+        busybox grep -qx Y /sys/module/workqueue/parameters/power_efficient
+        /bin/clamp-probe
+        ;;
+esac
+echo "PULSE_CORE_PASS $(busybox uname -r)"
+exec busybox poweroff -f
+EOF
+chmod 755 "$fs/init"
+(cd "$fs"; find . -print0 | sort -z | cpio --quiet --null -o -H newc | gzip -n) > "$temp/init.cpio.gz"
+timeout 90 "${QEMU:-qemu-system-x86_64}" -L "${QEMU_DATA:-/usr/share/qemu}" \
+    -bios "${QEMU_BIOS:-/usr/share/seabios/bios-256k.bin}" \
+    -machine q35,accel=tcg -cpu max -smp 1 -m 768 -display none -nic none -nodefaults \
+    -monitor none -serial stdio -no-reboot -kernel "$image" -initrd "$temp/init.cpio.gz" \
+    -append "console=ttyS0 panic=-1 quiet" | tee "$report"
+grep -q '^PULSE_CORE_PASS ' "$report"
+grep -q 'Power down' "$report"
+! grep -q 'Kernel panic' "$report"

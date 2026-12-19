@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Measure total battery energy change over a timed interval without changing power settings."""
+import argparse
+import json
+import runpy
+import sys
+import time
+from pathlib import Path
+
+tools = runpy.run_path(str(Path(__file__).resolve().parents[1] / "platform/pulsectl"))
+
+
+def reading(sample):
+    packs = sample["batteries"]
+    if not packs or sample["source"] != "battery":
+        raise ValueError("Requires a laptop discharging on battery.")
+    if any(p["status"] not in ("Discharging", "Not charging") or p["energy_now"] is None
+           for p in packs.values()):
+        raise ValueError("One or more battery packs lack compatible energy readings or are charging.")
+    return {name: p["energy_now"] for name, p in packs.items()}
+
+
+def measure(seconds, report=tools["energy"], clock=time.monotonic, wait=time.sleep):
+    sample = report()
+    first = reading(sample)
+    start = clock()
+    previous = first
+    while True:
+        left = seconds - (clock() - start)
+        if left <= 0:
+            break
+        wait(min(10, left))
+        current = reading(report())
+        if current.keys() != first.keys() or any(current[k] > previous[k] for k in current):
+            raise ValueError("Battery inventory changed or an energy counter increased. Repeat the trial.")
+        previous = current
+    duration = clock() - start
+    consumed = sum(first.values()) - sum(previous.values())
+    if consumed <= 0:
+        raise ValueError("No measured discharge. Try a longer interval.")
+    return {
+        "kernel": tools["kernel_identity"]()["release"],
+        "duration_seconds": round(duration, 3),
+        "energy_used_Wh": round(consumed, 6),
+        "average_system_W": round(consumed * 3600.0 / duration, 4),
+        "initial_idle_governor": sample["idle_governor"],
+        "initial_energy_preferences": sample["energy_preferences"],
+        "efficient_workqueues": sample["efficient_workqueues"],
+    }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--seconds", type=int, default=900)
+    args = parser.parse_args()
+    if not 60 <= args.seconds <= 86400:
+        parser.error("Choose 60 to 86400 seconds.")
+    try:
+        print(json.dumps(measure(args.seconds), indent=2))
+    except ValueError as error:
+        sys.exit(str(error))

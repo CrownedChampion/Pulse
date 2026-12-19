@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 022
+if [[ $# != 2 ]]; then
+    echo "Usage: $0 RECOVERY_SOURCE_ARCHIVES PACKAGE_OUTPUT_DIRECTORY" >&2
+    exit 2
+fi
+archives=$(realpath "$1")
+out=$(realpath -m "$2")
+repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
+libc_source=$(dpkg-query -W -f='${source:Version}' libc6-dev)
+libc_dsc="glibc_${libc_source#*:}.dsc"
+if ! awk -v name="$libc_dsc" '{ sub("^\\./", "", $2); if ($2 == name) found=1 } END { exit !found }' \
+    "$repo/recovery-source.SHA256SUMS"; then
+    echo "The installed libc6-dev source ($libc_source) is absent from the recovery source manifest." >&2
+    exit 1
+fi
+(
+    cd -- "$archives"
+    sha256sum -c "$repo/recovery-source.SHA256SUMS"
+)
+temp=$(mktemp -d)
+trap 'rm -rf -- "$temp"' EXIT
+src="$temp/busybox"
+dpkg-source --no-check -x "$archives/busybox_1.37.0-6.dsc" "$src"
+patch -d "$src" -p1 <"$repo/platform/patches/recovery-banner.patch"
+make -C "$src" -f debian/rules DEB_BUILD_OPTIONS="parallel=${PULSE_JOBS:-4} terse nocheck" \
+    build-deb build-static
+for flavor in deb static; do
+    install -D -m 755 "$src/b/$flavor/busybox" "$temp/variants/$flavor/busybox"
+    strip --strip-unneeded "$temp/variants/$flavor/busybox"
+done
+"$repo/scripts/package-recovery" "$src" "$temp/variants" "$out"

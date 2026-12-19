@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 022
+if [[ $# != 3 ]]; then
+    echo "Usage: $0 DEBIAN_SOURCE KERNEL_BUILD_DIRECTORY PACKAGE_OUTPUT_DIRECTORY" >&2
+    exit 2
+fi
+src=$(realpath "$1")
+build=$(realpath "$2")
+out=$(realpath -m "$3")
+mkdir -p -- "$out"
+repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
+source "$repo/kernel.lock"
+release=$(cat "$build/include/config/kernel.release")
+if [[ "$release" != "$pulse_release" ]]; then
+    echo "Unexpected Pulse kernel release: $release" >&2
+    exit 1
+fi
+version=$pulse_package_version
+test -s "$build/Module.symvers"
+test -s "$build/arch/x86/boot/bzImage"
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(date -u -d "$kernel_build_timestamp" +%s)}
+
+control() {
+    local tree=$1 package=$2 description=$3 dependencies=$4
+    install -d -m 755 "$tree/DEBIAN" "$tree/usr/share/doc/$package"
+    install -m 644 "$src/COPYING" "$tree/usr/share/doc/$package/copyright"
+    cat >"$tree/DEBIAN/control" <<EOF
+Package: $package
+Version: $version
+Architecture: amd64
+Section: kernel
+Priority: optional
+Maintainer: Pulse Kernel project
+Depends: $dependencies
+Description: $description
+EOF
+}
+
+build_deb() {
+    local tree=$1 package=$2
+    local file="${package}_${version}_amd64.deb"
+    dpkg-deb --root-owner-group --uniform-compression -Zxz -z3 --build "$tree" "$tmp/$file"
+    mv -f -- "$tmp/$file" "$out/$file"
+}
+
+image="$tmp/image"
+image_name="linux-image-$release"
+control "$image" "$image_name" "Pulse R3 Linux image and signed modules for amd64" \
+    'kmod, linux-base, initramfs-tools | linux-initramfs-tool'
+install -d -m 755 "$image/boot" "$image/usr/lib"
+install -m 644 "$build/.config" "$image/boot/config-$release"
+install -m 644 "$build/System.map" "$image/boot/System.map-$release"
+install -m 644 "$build/certs/signing_key.x509" \
+    "$image/usr/share/doc/$image_name/module-signing.der"
+install -m 644 "$repo/kernel.lock" "$image/usr/share/doc/$image_name/kernel.lock"
+
+if [[ -n "${PULSE_PE_SIGNING_KEY:-}" || -n "${PULSE_PE_SIGNING_CERT:-}" ]]; then
+    : "${PULSE_PE_SIGNING_KEY:?Set PULSE_PE_SIGNING_KEY with PULSE_PE_SIGNING_CERT}"
+    : "${PULSE_PE_SIGNING_CERT:?Set PULSE_PE_SIGNING_CERT with PULSE_PE_SIGNING_KEY}"
+    "$repo/scripts/sign-r18-boot" "$build/arch/x86/boot/bzImage" \
+        "$PULSE_PE_SIGNING_CERT" "$PULSE_PE_SIGNING_KEY" "$image/boot/vmlinuz-$release"
+    openssl x509 -in "$PULSE_PE_SIGNING_CERT" -outform DER \
+        -out "$image/usr/share/doc/$image_name/boot-signing.der"
+else
+    install -m 644 "$build/arch/x86/boot/bzImage" "$image/boot/vmlinuz-$release"
+fi
+chmod 644 "$image/boot/vmlinuz-$release"
+make -C "$src" O="$build" ARCH=x86_64 -j"${PULSE_JOBS:-4}" \
+    INSTALL_MOD_PATH="$image" INSTALL_MOD_STRIP=1 modules_install
+rm -f -- "$image/lib/modules/$release/build"
+mv -- "$image/lib/modules" "$image/usr/lib/"
+rmdir -- "$image/lib"
+
+# Use the installed distribution's existing initramfs and bootloader hooks.
+for hook in postinst postrm; do
+    cat >"$image/DEBIAN/$hook" <<EOF
+#!/bin/sh
+set -e
+export DEB_MAINT_PARAMS="\$*"
+export INITRD=Yes
+if [ -d /etc/kernel/$hook.d ]; then
+    run-parts --arg="$release" --arg="/boot/vmlinuz-$release" /etc/kernel/$hook.d
+fi
+EOF
+    chmod 755 "$image/DEBIAN/$hook"
+done
+build_deb "$image" "$image_name"
+
+headers="$tmp/headers"
+headers_name="linux-headers-$release"
+control "$headers" "$headers_name" "Pulse R3 Linux headers for external amd64 modules" \
+    'gcc-14, make, binutils, libc6-dev, libelf1t64, libssl3t64'
+(
+    cd -- "$build"
+    CC=gcc HOSTCC=gcc SRCARCH=x86 srctree="$src" \
+        "$src/scripts/package/install-extmod-build" "$headers/usr/src/$headers_name"
+)
+install -p -m 644 "$build/.config" "$headers/usr/src/$headers_name/.config"
+install -d -m 755 "$headers/usr/lib/modules/$release"
+ln -s "/usr/src/$headers_name" "$headers/usr/lib/modules/$release/build"
+cat >"$headers/DEBIAN/postinst" <<EOF
+#!/bin/sh
+set -e
+if [ "\$1" = configure ] && [ -d /etc/kernel/header_postinst.d ]; then
+    run-parts --arg="$release" /etc/kernel/header_postinst.d
+fi
+EOF
+chmod 755 "$headers/DEBIAN/postinst"
+build_deb "$headers" "$headers_name"

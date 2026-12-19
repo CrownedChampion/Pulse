@@ -1,0 +1,13 @@
+# Modules reported missing from the live R18 sequence 32 early boot payload.
+bochs
+cqhci
+crc32_generic
+crc32_pclmul
+drm_vram_helper
+isofs
+mmc_core
+sdhci
+sdhci_acpi
+sdhci_pci
+ufshcd_core
+ufshcd_pci

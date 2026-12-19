@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+usage() {
+    cat <<'EOF'
+Usage: build-fast-initramfs --kernel RELEASE --root-fstype ext4|btrfs --output PATH
+                            [--config-dir DIR] [--defer-other-filesystem] [--compression lz4]
+
+Build a separate candidate with initramfs-tools and the existing host settings.
+The output must be a new path with a different name from the normal initrd.
+Set --defer-other-filesystem only when that filesystem is unnecessary before
+switch-root. Its bare force-load entry is deferred and its driver remains
+available in the candidate. Options and entries from other hooks are preserved.
+Set --compression lz4 for a separate compression trial. The existing
+compression setting is used when this option is omitted.
+EOF
+}
+
+fail() {
+    printf 'Pulse: %s\n' "$*" >&2
+    exit 1
+}
+
+release=
+root_fstype=
+output=
+config=/etc/initramfs-tools
+defer=no
+compression=
+while (( $# )); do
+    case "$1" in
+        --help|-h) usage; exit 0 ;;
+        --defer-other-filesystem) defer=yes; shift ;;
+        --kernel|--root-fstype|--output|--config-dir|--compression)
+            [[ -n "${2:-}" && "$2" != --* ]] || fail "Missing value for $1"
+            case "$1" in
+                --kernel) release=$2 ;;
+                --root-fstype) root_fstype=$2 ;;
+                --output) output=$2 ;;
+                --config-dir) config=$2 ;;
+                --compression) compression=$2 ;;
+            esac
+            shift 2
+            ;;
+        *) fail "Unknown option $1. See --help." ;;
+    esac
+done
+
+[[ "$release" =~ ^[0-9]+[.][0-9]+[.][0-9]+-pulse-(v1(-full)?|r[23])-amd64$ ]] ||
+    fail 'Specify the installed Pulse release with --kernel.'
+case "$root_fstype" in
+    ext4) other=btrfs ;;
+    btrfs) other=ext4 ;;
+    *) fail 'Specify ext4 or btrfs with --root-fstype.' ;;
+esac
+[[ -n "$output" ]] || fail 'Specify a new candidate file with --output.'
+name=${output##*/}
+[[ -n "$name" && "$name" != "." && "$name" != ".." && "$name" != "initrd.img-$release" ]] ||
+    fail 'Choose a separate candidate filename.'
+output_dir=$(realpath -m -- "$(dirname -- "$output")")
+[[ -d "$output_dir" ]] || fail "Output directory does not exist: $output_dir"
+output="$output_dir/$name"
+[[ ! -e "$output" && ! -L "$output" ]] || fail "Output already exists: $output"
+[[ -r "$config/initramfs.conf" ]] || fail "Missing configuration: $config/initramfs.conf"
+for tool in mkinitramfs lsinitramfs modinfo; do
+    command -v "$tool" >/dev/null || fail "Required tool is unavailable: $tool"
+done
+compression_args=()
+if [[ -n "$compression" ]]; then
+    [[ "$compression" == lz4 ]] || fail 'The optional compression trial supports lz4.'
+    command -v lz4 >/dev/null && command -v lz4cat >/dev/null ||
+        fail 'Install the lz4 package for this trial.'
+    grep -Fxq 'CONFIG_RD_LZ4=y' "/boot/config-$release" ||
+        fail 'LZ4 initramfs support could not be verified in the target kernel config.'
+    compression_args=(-c lz4 -l 1)
+fi
+
+scratch=$(mktemp -d /tmp/pulse-fast-initramfs.XXXXXXXX)
+staged_output=
+trap '[[ -z "$staged_output" ]] || rm -f -- "$staged_output"; rm -rf -- "$scratch"' EXIT
+mkdir "$scratch/config"
+cp -aL -- "$config/." "$scratch/config/"
+required=("$root_fstype")
+if [[ "$release" == *-pulse-r[23]-amd64 ]]; then
+    repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
+    while IFS= read -r module; do
+        [[ -z "$module" || "$module" == \#* ]] && continue
+        required+=("$module")
+    done <"$repo/platform/r18-early-modules"
+fi
+modules="$scratch/config/modules"
+
+if [[ "$defer" == yes && -f "$modules" ]] &&
+   grep -Eq "^[[:space:]]*$other[[:space:]]*$" "$modules"; then
+    awk -v module="$other" '$1 != module || NF != 1' "$modules" >"$scratch/modules"
+    mv -T -- "$scratch/modules" "$modules"
+    early="$scratch/config/pulse-early-modules"
+    touch "$scratch/early"
+    if [[ -f "$early" ]]; then
+        cat -- "$early" >"$scratch/early"
+    fi
+    printf '\n%s\n' "$other" >>"$scratch/early"
+    mv -T -- "$scratch/early" "$early"
+    required+=("$other")
+    printf 'Deferred the bare %s entry. Verify all early mounts on the target.\n' "$other"
+fi
+
+mkinitramfs -d "$scratch/config" "${compression_args[@]}" -o "$scratch/initrd" "$release"
+lsinitramfs "$scratch/initrd" >"$scratch/files"
+for module in "${required[@]}"; do
+    filename=$(modinfo -k "$release" -F filename "$module") ||
+        fail "No $module driver in $release."
+    if [[ "$filename" != '(builtin)' ]]; then
+        awk -F/ -v release="$release" -v module="$module" '
+            index($0, "lib/modules/" release "/") {
+                name = $NF
+                gsub(/-/, "_", name)
+                if (name == module ".ko" || name == module ".ko.xz" ||
+                    name == module ".ko.zst" || name == module ".ko.gz") present = 1
+            }
+            END { exit !present }
+        ' "$scratch/files" || fail "The candidate does not contain the $module driver."
+    fi
+done
+
+staged_output=$(mktemp -- "$output_dir/.pulse-initrd.XXXXXXXX")
+install -m 600 -- "$scratch/initrd" "$staged_output"
+mv -T --update=none-fail -- "$staged_output" "$output"
+printf 'Candidate built at %s. Select it through the existing one-shot and signing workflow.\n' "$output"

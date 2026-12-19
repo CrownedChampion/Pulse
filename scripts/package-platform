@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 022
+if [[ $# != 1 ]]; then
+    echo "Usage: $0 PACKAGE_OUTPUT_DIRECTORY" >&2
+    exit 2
+fi
+repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
+out=$(realpath -m "$1")
+mkdir -p "$out"
+tree=$(mktemp -d)
+trap 'rm -rf -- "$tree"' EXIT
+stage="$tree/stage"
+install -d -m 755 "$stage/DEBIAN" "$stage/usr/lib/pulse" "$stage/usr/bin" "$stage/usr/share/applications"
+install -m 755 "$repo/platform/pulsectl" "$repo/platform/pulse-terminal" "$stage/usr/lib/pulse/"
+"${CC:-cc}" -O2 -fPIE -pie -D_FORTIFY_SOURCE=2 -fstack-protector-strong \
+    -Wall -Wextra -Wl,-z,relro,-z,now -o "$stage/usr/lib/pulse/pulse-exec" "$repo/platform/pulse-exec.c"
+install -m 644 "$repo/platform/guard.py" "$stage/usr/lib/pulse/guard.py"
+install -m 644 "$repo/platform/pulse-terminal.desktop" "$stage/usr/share/applications/"
+install -D -m 755 "$repo/platform/pulse-early-devices" \
+    "$stage/usr/share/initramfs-tools/hooks/pulse-early-devices"
+install -D -m 644 "$repo/platform/r18-early-modules" \
+    "$stage/usr/share/pulse/r18-early-modules"
+ln -s ../lib/pulse/pulsectl "$stage/usr/bin/pulsectl"
+ln -s ../lib/pulse/pulse-terminal "$stage/usr/bin/pulse-terminal"
+cat >"$stage/DEBIAN/control" <<'EOF'
+Package: pulse-platform
+Version: 1.1.0~r3
+Architecture: amd64
+Section: admin
+Priority: optional
+Maintainer: Pulse Kernel project
+Depends: python3, bash, coreutils, libc6, bubblewrap (>= 0.11), openssl, libseccomp2
+Suggests: systemd, power-profiles-daemon, xdg-utils, udev
+Description: Pulse Terminal, workload profiles, diagnostics and application sandbox
+ Provides the Pulse Terminal launcher and the pulsectl integration command.
+EOF
+SOURCE_DATE_EPOCH=1797552000 dpkg-deb --root-owner-group --uniform-compression -Zxz \
+    --build "$stage" "$tree/pulse-platform_1.1.0~r3_amd64.deb"
+mv -f -- "$tree/pulse-platform_1.1.0~r3_amd64.deb" "$out/"

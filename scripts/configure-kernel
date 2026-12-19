@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# -lt 3 || $# -gt 4 ]]; then
+    echo "Usage: $0 DEBIAN_SOURCE OUTPUT_DIRECTORY EXTRACTED_DEBIAN_DEB [full]" >&2
+    exit 2
+fi
+repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
+source "$repo/kernel.lock"
+src=$(realpath "$1")
+out=$(realpath -m "$2")
+base=$(realpath "$3")
+if [[ ${4:-full} != full ]]; then
+    echo "Pulse R3 builds with full R18 driver coverage." >&2
+    exit 2
+fi
+test -f "$src/Makefile"
+mkdir -p "$out"
+config="$out/.config"
+printf '%s  %s\n' "$config_sha256" "$base/boot/config-$kernel_release" | sha256sum -c
+cp "$base/boot/config-$kernel_release" "$config"
+run_make() {
+    make -C "$src" O="$out" ARCH=x86_64 "$@"
+}
+
+suffix=${pulse_release#"$kernel_base_version"}
+"$src/scripts/config" --file "$config" \
+    --set-str LOCALVERSION "$suffix" --disable LOCALVERSION_AUTO \
+    --disable PREEMPT_VOLUNTARY --enable PREEMPT --enable PREEMPT_DYNAMIC \
+    --enable MODULE_SIG_ALL --set-str MODULE_SIG_KEY "certs/signing_key.pem" \
+    --enable DEBUG_INFO_NONE --disable DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT \
+    --disable DEBUG_INFO_DWARF4 --disable DEBUG_INFO_DWARF5 \
+    --disable DEBUG_INFO_BTF --disable DEBUG_INFO_BTF_MODULES
+# The rebased tree still provides the MLX90635 sensor driver present in live R18.
+# Preserve the existing Pulse configuration-reporting module as well.
+"$src/scripts/config" --file "$config" --module MLX90635 --module IKCONFIG --disable IKCONFIG_PROC
+# Provide both idle governors, the existing menu default and optional TEO.
+# Keep performance controls per task or cgroup. Leave voltage and fan policy to firmware.
+"$src/scripts/config" --file "$config" \
+    --enable CPU_IDLE_GOV_TEO --enable CPU_IDLE_GOV_MENU \
+    --enable WQ_POWER_EFFICIENT_DEFAULT --enable UCLAMP_TASK --enable UCLAMP_TASK_GROUP \
+    --enable AMD_WBRF --enable ACPI_DPTF --module DPTF_POWER --disable DPTF_PCH_FIVR \
+    --module LENOVO_WMI_CAMERA --module SENSORS_LENOVO_EC \
+    --module SENSORS_GIGABYTE_WATERFORCE --module SENSORS_ASUS_ROG_RYUJIN \
+    --module SENSORS_NZXT_KRAKEN2 --module SENSORS_NZXT_KRAKEN3 --module SENSORS_NZXT_SMART2 \
+    --module MT7921S --module BT_MTKSDIO --module ATH10K_SDIO
+run_make olddefconfig
+for option in PREEMPT PREEMPT_DYNAMIC SECURITY_APPARMOR SECURITY_LANDLOCK \
+    SECCOMP_FILTER RANDOMIZE_BASE HARDENED_USERCOPY STACKPROTECTOR_STRONG \
+    MODULE_SIG_ALL INIT_ON_ALLOC_DEFAULT_ON INIT_STACK_ALL_ZERO FORTIFY_SOURCE \
+    BPF_UNPRIV_DEFAULT_OFF LOCK_DOWN_IN_EFI_SECURE_BOOT RANDOMIZE_KSTACK_OFFSET_DEFAULT \
+    CPU_MITIGATIONS IA32_EMULATION PSI CGROUPS UCLAMP_TASK UCLAMP_TASK_GROUP \
+    CPU_IDLE_GOV_MENU CPU_IDLE_GOV_TEO X86_INTEL_PSTATE X86_AMD_PSTATE \
+    WQ_POWER_EFFICIENT_DEFAULT RCU_LAZY ACPI_DPTF AMD_WBRF FANOTIFY_ACCESS_PERMISSIONS; do
+    grep -Fxq "CONFIG_$option=y" "$config" || {
+        echo "Required option missing: CONFIG_$option" >&2
+        exit 1
+    }
+done
+for option in MLX90635 DPTF_POWER LENOVO_WMI_CAMERA SENSORS_LENOVO_EC \
+    SENSORS_GIGABYTE_WATERFORCE SENSORS_ASUS_ROG_RYUJIN SENSORS_NZXT_KRAKEN2 \
+    SENSORS_NZXT_KRAKEN3 SENSORS_NZXT_SMART2 MT7921S BT_MTKSDIO ATH10K_SDIO \
+    AMD_PMC AMD_PMF IDEAPAD_LAPTOP DM_CRYPT DM_INTEGRITY; do
+    grep -Fxq "CONFIG_$option=m" "$config" || {
+        echo "Required driver missing: CONFIG_$option" >&2
+        exit 1
+    }
+done
+printf "Configured %s with full R18 driver coverage\n" "$pulse_release"

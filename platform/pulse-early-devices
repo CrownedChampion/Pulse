@@ -1,0 +1,56 @@
+#!/bin/sh
+set -eu
+
+if [ "${1:-}" = prereqs ]; then
+    exit 0
+fi
+
+case "${version:-}" in
+    *-pulse-v1-amd64|*-pulse-v1-full-amd64|*-pulse-r[23]-amd64) ;;
+    *) exit 0 ;;
+esac
+
+stage_modules() {
+    list=$1
+    required=$2
+    while IFS= read -r line || [ -n "$line" ]; do
+        entry=${line%%#*}
+        read -r module rest <<MODULE
+$entry
+MODULE
+        [ -n "$module" ] || continue
+        case "$module" in
+            -*|*[!a-zA-Z0-9_-]*)
+                printf 'Pulse: skipping invalid early module %s\n' "$module" >&2
+                [ "$required" = no ] || return 1
+                continue
+                ;;
+        esac
+        if [ -n "$rest" ]; then
+            printf 'Pulse: use one module name per line in %s\n' "$list" >&2
+            [ "$required" = no ] || return 1
+            continue
+        fi
+        if filename=$(modinfo -k "$version" -F filename "$module" 2>/dev/null); then
+            [ "$filename" != "(builtin)" ] || continue
+            manual_add_modules "$module"
+        else
+            printf 'Pulse: %s is unavailable for %s\n' "$module" "$version" >&2
+            [ "$required" = no ] || return 1
+        fi
+    done <"$list"
+}
+
+config="${CONFDIR:-/etc/initramfs-tools}/pulse-early-modules"
+if [ -f "$config" ] || [ "${version%-pulse-r[23]-amd64}" != "$version" ]; then
+    . /usr/share/initramfs-tools/hook-functions
+fi
+
+# Stage the R18 recovery and device drivers for udev coldplug. Modules for
+# devices absent from the machine do not need a forced load at boot.
+if [ "${version%-pulse-r[23]-amd64}" != "$version" ]; then
+    stage_modules /usr/share/pulse/r18-early-modules yes
+fi
+if [ -f "$config" ]; then
+    stage_modules "$config" no
+fi

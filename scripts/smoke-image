@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# -lt 2 || $# -gt 3 ]]; then
+    echo "Usage: $0 IMAGE_DEB SERIAL_LOG [ext4|btrfs]" >&2
+    echo 'Set PULSE_QEMU_STORAGE=nvme to test the NVMe root driver.' >&2
+    exit 2
+fi
+deb=$(realpath "$1")
+log=$(realpath -m "$2")
+fs=${3:-ext4}
+scripts=$(cd -- "$(dirname -- "$0")" && pwd)
+qemu=${QEMU:-qemu-system-x86_64}
+qemu_data=${QEMU_DATA:-/usr/share/qemu}
+busybox=${BUSYBOX:-/usr/bin/busybox}
+cpio=${CPIO:-cpio}
+bios=${QEMU_BIOS:-/usr/share/seabios/bios-256k.bin}
+temp=$(mktemp -d)
+trap 'rm -rf -- "$temp"' EXIT
+
+package=$(dpkg-deb -f "$deb" Package)
+release=${package#linux-image-}
+pulse_release='^6[.]12[.][0-9]+-pulse-(v1(-full)?|r[23])-amd64$'
+debian_release='^6[.]12[.][0-9]+[+]deb13([+][0-9]+)?-amd64$'
+if [[ "$package" != linux-image-* ||
+      ( ! "$release" =~ $pulse_release && ! "$release" =~ $debian_release ) ]]; then
+    echo "Unexpected kernel package: $package" >&2
+    exit 2
+fi
+storage=${PULSE_QEMU_STORAGE:-virtio}
+case "$storage" in
+    virtio)
+        storage_modules=(virtio_blk)
+        root_device=/dev/vda
+        if [[ -n "${PULSE_OVMF_DIR:-}" ]]; then
+            root_device=/dev/vdb
+        fi
+        disk=(-drive "file=$temp/root.img,format=raw,if=virtio")
+        ;;
+    nvme)
+        storage_modules=(nvme-auth nvme-core nvme)
+        root_device=/dev/nvme0n1
+        disk=(-drive "file=$temp/root.img,format=raw,if=none,id=pulse-root"
+              -device nvme,drive=pulse-root,serial=pulse-smoke-root)
+        ;;
+    *) echo "Unsupported smoke storage: $storage" >&2; exit 2 ;;
+esac
+dpkg-deb -x "$deb" "$temp/deb"
+kernel="$temp/deb/boot/vmlinuz-$release"
+test -s "$kernel"
+
+initramfs="$temp/initramfs"
+rootfs="$temp/rootfs"
+mkdir -p "$initramfs"/{bin,dev,proc,sys,cgroup,modules,newroot}
+mkdir -p "$rootfs"/{bin,dev,proc,sys,sbin,etc}
+install -m 755 "$busybox" "$initramfs/bin/busybox"
+install -m 755 "$busybox" "$rootfs/bin/busybox"
+for applet in uname mount grep cat insmod sleep poweroff switch_root; do
+    ln -s busybox "$initramfs/bin/$applet"
+done
+install -m 755 "$scripts/image-init" "$initramfs/init"
+install -m 755 "$scripts/image-root-init" "$rootfs/sbin/init"
+printf '%s\n' "$release" >"$initramfs/pulse-release"
+printf '%s\n' "$release" >"$rootfs/etc/pulse-release"
+if [[ -n "${PULSE_OVMF_DIR:-}" ]]; then
+    touch "$initramfs/pulse-secure-boot"
+fi
+printf '%s\n' "$root_device" >"$initramfs/pulse-root-device"
+printf '%s\n' "$root_device" >"$rootfs/etc/pulse-root-device"
+printf '%s\n' "$fs" >"$initramfs/pulse-fs"
+printf '%s\n' "$fs" >"$rootfs/etc/pulse-fs"
+if [[ -n "${PULSE_UNSIGNED_TEST_MODULE:-}" ]]; then
+    install -m 644 "$PULSE_UNSIGNED_TEST_MODULE" "$initramfs/unsigned-test.ko"
+fi
+if [[ -n "${PULSE_UNSIGNED_TEST_MODULE:-}" || "${PULSE_TEST_ISOLATION:-0}" = 1 ]]; then
+    "${CC:-cc}" -static -O2 -Wall -Wextra -Werror -o "$initramfs/bin/isolation-probe" \
+        "$scripts/../tests/isolation-probe.c"
+fi
+modules=(crc32c_generic)
+case "$fs" in
+    ext4)
+        modules+=(crc16 mbcache jbd2 ext4)
+        truncate -s 48M "$temp/root.img"
+        "${MKE2FS:-mke2fs}" -q -F -t ext4 -d "$rootfs" "$temp/root.img"
+        ;;
+    btrfs)
+        modules+=(libcrc32c raid6_pq xor blake2b_generic btrfs)
+        truncate -s 128M "$temp/root.img"
+        "${MKFS_BTRFS:-mkfs.btrfs}" -q -f --rootdir "$rootfs" "$temp/root.img"
+        ;;
+    *) echo "Unsupported smoke root filesystem: $fs" >&2; exit 2 ;;
+esac
+printf '%s\n' "${modules[@]}" >"$initramfs/load-order"
+printf '%s\n' "${storage_modules[@]}" >"$initramfs/storage-order"
+mods="$temp/deb/usr/lib/modules/$release"
+for module in "${storage_modules[@]}" "${modules[@]}"; do
+    path=$(find "$mods/kernel" -regextype posix-extended -type f -regex ".*/$module\.ko(\.(xz|gz|zst))?")
+    if [[ ! -f "$path" ]]; then
+        grep -Eq "/$module\.ko$" "$mods/modules.builtin"
+        sed -i "/^$module$/d" "$initramfs/load-order" "$initramfs/storage-order"
+        continue
+    fi
+    case "$path" in
+        *.xz) xz -dc -- "$path" ;;
+        *.gz) gzip -dc -- "$path" ;;
+        *.zst) zstd -dc -- "$path" ;;
+        *) cat -- "$path" ;;
+    esac >"$initramfs/modules/$module.ko"
+done
+(
+    cd -- "$initramfs"
+    find . -print0 | LC_ALL=C sort -z | "$cpio" --null -o -H newc --quiet | gzip -n
+) >"$temp/initramfs.cpio.gz"
+
+cmdline='console=ttyS0 panic=-1 module.sig_enforce=1'
+if [[ -n "${PULSE_OVMF_DIR:-}" ]]; then
+    # Debian OVMF's public test key is only used for this disposable VM.
+    test_keys=$(dirname -- "$PULSE_OVMF_DIR")/ovmf
+    stub=${EFI_STUB:-/usr/lib/systemd/boot/efi/linuxx64.efi.stub}
+    ukify=${UKIFY:-/usr/lib/systemd/ukify}
+    openssl pkey -in "$test_keys/PkKek-1-snakeoil.key" -passin pass:snakeoil \
+        -out "$temp/test-boot-key.pem"
+    cp "$PULSE_OVMF_DIR/OVMF_VARS_4M.snakeoil.fd" "$temp/ovmf-vars.fd"
+    chmod u+w "$temp/ovmf-vars.fd"
+    mkdir -p "$temp/esp/EFI/BOOT"
+    "$ukify" build --stub "$stub" --linux "$kernel" \
+        --initrd "$temp/initramfs.cpio.gz" --cmdline "$cmdline" \
+        --secureboot-private-key "$temp/test-boot-key.pem" \
+        --secureboot-certificate "$test_keys/PkKek-1-snakeoil.pem" \
+        --output "$temp/esp/EFI/BOOT/BOOTX64.EFI"
+    firmware=(
+        -machine q35,accel=tcg,smm=on
+        -global driver=cfi.pflash01,property=secure,value=on
+        -drive "if=pflash,format=raw,unit=0,readonly=on,file=$PULSE_OVMF_DIR/OVMF_CODE_4M.snakeoil.fd"
+        -drive "if=pflash,format=raw,unit=1,file=$temp/ovmf-vars.fd"
+    )
+    boot=(-drive "file=fat:ro:$temp/esp,format=raw,readonly=on,if=none,id=esp"
+          -device virtio-blk-pci,drive=esp,bootindex=1)
+else
+    firmware=(-machine q35,accel=tcg -bios "$bios")
+    boot=(-kernel "$kernel" -initrd "$temp/initramfs.cpio.gz" -append "$cmdline")
+fi
+timeout 120 "$qemu" -L "$qemu_data" "${firmware[@]}" \
+    -cpu max -smp 2 -m 1024 -display none -nic none -nodefaults -monitor none \
+    -serial stdio -no-reboot \
+    "${disk[@]}" "${boot[@]}" 2>&1 | tee "$log"
+tr -d '\r' <"$log" | grep -Fx "PULSE_SMOKE_PASS $release $fs"

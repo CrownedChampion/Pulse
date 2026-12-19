@@ -1,0 +1,12 @@
+#!/bin/busybox sh
+set -eu
+bb=/bin/busybox
+release=$("$bb" cat /etc/pulse-release)
+fs=$("$bb" cat /etc/pulse-fs)
+device=$("$bb" cat /etc/pulse-root-device)
+[ "$("$bb" uname -r)" = "$release" ]
+"$bb" grep -q "^$device / $fs ro[, ]" /proc/mounts
+read -r seconds idle </proc/uptime
+echo "PULSE_BOOT_SECONDS $seconds"
+echo "PULSE_SMOKE_PASS $release $fs"
+exec "$bb" poweroff -f

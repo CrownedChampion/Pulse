@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 022
+if [[ $# -lt 3 || $# -gt 4 ]]; then
+    echo "Usage: $0 SOURCE_ARCHIVES DEBIAN_BASELINE_DEB WORK_DIRECTORY [full]" >&2
+    exit 2
+fi
+repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
+source "$repo/kernel.lock"
+archives=$(realpath "$1")
+baseline=$(realpath "$2")
+work=$(realpath -m "$3")
+if [[ ${4:-full} != full ]]; then
+    echo "Pulse R3 builds with full R18 driver coverage." >&2
+    exit 2
+fi
+if [[ "$work" =~ [[:space:]] ]]; then
+    echo "Choose a kernel build directory without spaces." >&2
+    exit 2
+fi
+mkdir -p -- "$work"
+work=$(mktemp -d "$work/pulse-r3.XXXXXX")
+printf 'Native build directory %s\n' "$work"
+(
+    cd -- "$archives"
+    sha256sum -c "$repo/source.SHA256SUMS"
+)
+printf '%s  %s\n' "$kernel_deb_sha256" "$baseline" | sha256sum -c
+dpkg-deb -x "$baseline" "$work/debian-baseline"
+# The exact source archives were authenticated against Debian's signed Sources
+# index. The locked hashes above also allow offline source unpacking.
+dpkg-source --no-check -x "$archives/linux_${kernel_package_version}.dsc" "$work/linux"
+"$repo/scripts/configure-kernel" "$work/linux" "$work/kbuild" "$work/debian-baseline"
+"$repo/scripts/check-r3" --config "$work/kbuild/.config"
+if [[ -n "${PULSE_MODULE_SIGNING_PEM:-}" ]]; then
+    module_key=$(realpath -- "$PULSE_MODULE_SIGNING_PEM")
+    test -r "$module_key"
+    install -d -m 700 "$work/kbuild/certs"
+    ln -s -- "$module_key" "$work/kbuild/certs/signing_key.pem"
+fi
+export KBUILD_BUILD_USER=pulse KBUILD_BUILD_HOST=velora KBUILD_BUILD_VERSION=3
+export KBUILD_BUILD_TIMESTAMP="$kernel_build_timestamp"
+make -C "$work/linux" O="$work/kbuild" ARCH=x86_64 -j"${PULSE_JOBS:-4}" bzImage modules
+"$repo/scripts/package-kernel" "$work/linux" "$work/kbuild" "$work/packages"
+"$repo/scripts/package-platform" "$work/packages"
+printf 'Packages written to %s\n' "$work/packages"

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# -lt 4 || $# -gt 5 || ! "$4" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Usage: $0 BASELINE_DEB PULSE_DEB OUT_DIRECTORY RUNS_PER_IMAGE [ext4|btrfs]" >&2
+    exit 2
+fi
+dir=$(realpath -m "$3")
+mkdir -p "$dir"
+runner=$(cd -- "$(dirname -- "$0")" && pwd)/smoke-image
+csv="$dir/boots.csv"
+fs=${5:-ext4}
+printf 'image,run,seconds_to_synthetic_userspace,seconds_to_storage_driver\n' >"$csv"
+for ((run=1; run<=$4; run++)); do
+    # Alternate order to reduce warm-cache and host-temperature bias.
+    if (( run % 2 )); then order=(baseline pulse); else order=(pulse baseline); fi
+    for image in "${order[@]}"; do
+        if [[ "$image" == baseline ]]; then deb=$1; else deb=$2; fi
+        log="$dir/$image-$run.log"
+        if ! "$runner" "$deb" "$log" "$fs" >/dev/null; then
+            printf '%s,%s,FAILED,FAILED\n' "$image" "$run" >>"$csv"
+            exit 1
+        fi
+        seconds=$(awk '$1=="PULSE_BOOT_SECONDS" {print $2+0}' "$log")
+        storage=$(awk '$1=="PULSE_DEVICE_SECONDS" {print $2+0}' "$log")
+        [[ -n "$seconds" && -n "$storage" ]]
+        printf '%s,%s,%s,%s\n' "$image" "$run" "$seconds" "$storage" >>"$csv"
+    done
+done
+cat "$csv"

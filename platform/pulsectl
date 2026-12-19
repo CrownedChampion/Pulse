@@ -1,0 +1,343 @@
+#!/usr/bin/python3
+"""VeloraOS Pulse command-line interfaces."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+
+
+PROFILES = {
+    "balanced": (100, 100),
+    "interactive": (125, 110),
+    "gaming": (150, 110),
+    "creation": (120, 110),
+    "battery": (80, 90),
+    "background": (50, 50),
+}
+
+
+def read(path):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return None
+
+
+def kernel_identity():
+    release = os.uname().release
+    if release.endswith("-pulse-r3-amd64"):
+        name = "Pulse R3"
+    elif release.endswith("-pulse-r2-amd64"):
+        name = "Pulse R2"
+    elif release.endswith(("-pulse-v1-amd64", "-pulse-v1-full-amd64")):
+        name = "Pulse V1"
+    else:
+        name = "Linux"
+    return {"name": name, "release": release}
+
+
+def audit():
+    identity = kernel_identity()
+    return {
+        "kernel": identity["release"],
+        "kernel_name": identity["name"],
+        "lsms": read("/sys/kernel/security/lsm"),
+        "lockdown": read("/sys/kernel/security/lockdown"),
+        "module_sig_enforce": read("/sys/module/module/parameters/sig_enforce"),
+        "cgroup_controllers": read("/sys/fs/cgroup/cgroup.controllers"),
+        "pressure": {name: read(f"/proc/pressure/{name}") for name in ("cpu", "io", "memory")},
+        "mitigations": {path.name: read(path) for path in sorted(
+            Path("/sys/devices/system/cpu/vulnerabilities").glob("*")
+        )},
+        "unprivileged_bpf_disabled": read("/proc/sys/kernel/unprivileged_bpf_disabled"),
+    }
+
+
+def uevent_fields(device):
+    return dict(line.split("=", 1) for line in (read(device / "uevent") or "").splitlines()
+                if "=" in line)
+
+
+def pci_device(device):
+    fields = uevent_fields(device)
+    try:
+        vendor, model = fields["PCI_ID"].lower().split(":")
+        sub_vendor, sub_model = fields["PCI_SUBSYS_ID"].lower().split(":")
+        return {
+            "address": device.name, "vendor": f"0x{vendor}", "device": f"0x{model}",
+            "subsystem_vendor": f"0x{sub_vendor}", "subsystem_device": f"0x{sub_model}",
+            "class": f"0x{fields['PCI_CLASS'].lower().zfill(6)}", "driver": fields.get("DRIVER"),
+        }
+    except (KeyError, ValueError):
+        # Keep a partial result if a device is changing while sysfs is read.
+        fallback = {field: read(device / field) for field in
+                    ("vendor", "device", "subsystem_vendor", "subsystem_device", "class")}
+        if fallback["vendor"] is None:
+            return None
+        try:
+            driver = Path(os.readlink(device / "driver")).name
+        except OSError:
+            driver = None
+        return {"address": device.name, **fallback, "driver": driver}
+
+
+def hardware():
+    pci = [pci_device(device) for device in sorted(Path("/sys/bus/pci/devices").glob("*"))]
+    usb = []
+    for device in sorted(Path("/sys/bus/usb/devices").glob("*")):
+        fields = uevent_fields(device)
+        if fields.get("DEVTYPE") == "usb_device":
+            usb.append({"address": device.name, "product_id": fields.get("PRODUCT"),
+                        "bus": fields.get("BUSNUM"), "device": fields.get("DEVNUM")})
+    return {
+        "pci": [device for device in pci if device is not None],
+        "usb": usb,
+        "network_links": {item.name: read(item / "operstate")
+                          for item in sorted(Path("/sys/class/net").glob("*"))},
+        "rfkill": [{field: read(item / field) for field in ("type", "hard", "soft")}
+                   for item in sorted(Path("/sys/class/rfkill").glob("rfkill*"))],
+        "power_supplies": [{field: read(item / field) for field in ("type", "online", "status")}
+                           for item in sorted(Path("/sys/class/power_supply").glob("*"))],
+        "cpu_policies": {item.name: {
+            field: read(item / field) for field in
+            ("scaling_driver", "scaling_governor", "energy_performance_preference")
+        } for item in sorted(Path("/sys/devices/system/cpu/cpufreq").glob("policy*"))},
+    }
+
+
+def watch_hardware():
+    command = ["/usr/bin/stdbuf", "-oL", "/usr/bin/udevadm", "monitor", "--udev"]
+    command.extend(f"--subsystem-match={subsystem}" for subsystem in
+                   ("pci", "usb", "net", "rfkill", "power_supply", "cpufreq"))
+    previous = None
+    previous_handler = signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        with subprocess.Popen(command, stdout=subprocess.PIPE, text=True,
+                              env={**os.environ, "LC_ALL": "C"}) as monitor:
+            try:
+                for line in monitor.stdout:
+                    initial = previous is None and line.startswith("UDEV -")
+                    event = line.startswith("UDEV") and line[4:].lstrip().startswith("[")
+                    if initial or event:
+                        current = hardware()
+                        if current != previous:
+                            print(json.dumps({"schema": 1, "data": current}), flush=True)
+                            previous = current
+                return monitor.wait() or 1
+            finally:
+                if monitor.poll() is None:
+                    monitor.terminate()
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        signal.signal(signal.SIGTERM, previous_handler)
+
+
+def files():
+    home = Path.home()
+    data = Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share")
+    if not data.is_absolute():
+        data = home / ".local/share"
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+    if not config.is_absolute():
+        config = home / ".config"
+    locations = {"games": str(data / "velora/games"), "compatibility": str(data / "velora/compatibility")}
+    config_path = config / "velora/pulse-paths.json"
+    if config_path.is_file():
+        with config_path.open() as stream:
+            overrides = json.load(stream)
+        if not isinstance(overrides, dict) or set(overrides) - set(locations):
+            raise ValueError("Unknown keys in Velora Pulse paths")
+        for name, value in overrides.items():
+            if not isinstance(value, str) or not Path(value).is_absolute():
+                raise ValueError(f"Velora Pulse path {name} must be absolute")
+            locations[name] = value
+    devices = []
+    for line in (read("/proc/self/mountinfo") or "").splitlines():
+        fields = line.split()
+        if len(fields) > 5:
+            path = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), fields[4])
+            if path.startswith(("/run/media/", "/media/")):
+                devices.append(path)
+    return {
+        "home": str(home), "applications": [str(data / "applications"), "/usr/share/applications"],
+        **locations,
+        "devices": sorted(set(devices)), "system": ["/boot", "/etc"],
+    }
+
+
+def power_source(root=Path("/sys/class/power_supply")):
+    external = discharging = False
+    for supply in root.glob("*"):
+        if read(supply / "scope") == "Device":
+            continue
+        kind = read(supply / "type")
+        if kind == "Battery":
+            if read(supply / "present") != "0" and read(supply / "status") == "Discharging":
+                discharging = True
+        elif kind in ("Mains", "USB", "USB_C", "USB_PD") and read(supply / "online") == "1":
+            external = True
+    if discharging:
+        return "battery"
+    return "ac" if external else "unknown"
+
+
+def energy(root=Path("/sys")):
+    supplies = root / "class/power_supply"
+    idle = root / "devices/system/cpu/cpuidle"
+    batteries = {}
+    for device in sorted(supplies.glob("*")):
+        if (read(device / "type") != "Battery" or read(device / "scope") == "Device"
+                or read(device / "present") == "0"):
+            continue
+        battery = {"status": read(device / "status")}
+        for field in ("energy_now", "energy_full", "power_now"):
+            raw = read(device / field)
+            battery[field] = int(raw) / 1_000_000 if raw and raw.isdecimal() else None
+        batteries[device.name] = battery
+    return {
+        "source": power_source(supplies), "batteries": batteries,
+        "units": {"energy_now": "Wh", "energy_full": "Wh", "power_now": "W"},
+        "idle_governor": read(idle / "current_governor_ro") or read(idle / "current_governor"),
+        "idle_choices": (read(idle / "available_governors") or "").split(),
+        "efficient_workqueues": read(root / "module/workqueue/parameters/power_efficient"),
+        "energy_preferences": sorted({epp for cpu in (idle.parent / "cpufreq").glob("policy*")
+                                      if (epp := read(cpu / "energy_performance_preference"))}),
+    }
+
+
+def scheduler_hint(profile, mode, performance, supply):
+    if profile in ("background", "battery") or mode == "power-saver":
+        return "efficient"
+    if (performance or mode == "performance") and supply == "ac":
+        return "boost"
+    return None
+
+
+def have_user_manager():
+    return (Path("/usr/bin/systemd-run").is_file() and Path("/run/systemd/system").is_dir()
+            and Path(f"/run/user/{os.getuid()}/systemd/private").is_socket())
+
+
+def power_profile_available(profile):
+    try:
+        profiles = subprocess.run(
+            ["/usr/bin/powerprofilesctl", "list"], text=True, capture_output=True,
+            timeout=0.4, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return profiles.returncode == 0 and bool(
+        re.search(rf"(?m)^[ \t]*\*?[ \t]*{re.escape(profile)}:", profiles.stdout)
+    )
+
+
+def automatic_power_profile():
+    if power_source() == "battery" and power_profile_available("power-saver"):
+        return "power-saver"
+    return None
+
+
+def run_workload(profile, power_profile, command, *, performance=False):
+    if not command:
+        raise ValueError("Provide a command after --")
+    if os.geteuid() == 0:
+        raise ValueError("Run workloads as the logged-in user")
+    cpu, io = PROFILES[profile]
+    supply = power_source()
+    hint = scheduler_hint(profile, power_profile, performance, supply)
+    helper = Path(__file__).resolve().with_name("pulse-exec")
+    if hint and helper.is_file() and kernel_identity()["release"].endswith("-pulse-r3-amd64"):
+        command = [str(helper), hint, "--", *command]
+    if performance:
+        cpu += 30
+        io += 15
+        if supply == "ac" and hint != "efficient":
+            power_profile = "performance"
+    if power_profile == "performance" and (supply != "ac" or hint == "efficient"):
+        power_profile = None
+    if power_profile == "auto":
+        power_profile = automatic_power_profile()
+    elif power_profile == "power-saver" and not power_profile_available("power-saver"):
+        power_profile = None
+    elif power_profile == "performance" and not power_profile_available("performance"):
+        print("pulse: system performance mode unavailable, continuing with process settings", file=sys.stderr)
+        power_profile = None
+    if power_profile:
+        command = [
+            "/usr/bin/powerprofilesctl", "launch", "--profile", power_profile,
+            "--appid", "org.velora.Pulse", "--reason", f"Pulse {profile} workload",
+            "--", *command,
+        ]
+    if not have_user_manager():
+        # Velora's native session has no systemd user manager. Decide before
+        # launching so a nonzero exit can never result in a second launch.
+        return subprocess.run(command, check=False).returncode
+    return subprocess.run(
+        ["/usr/bin/systemd-run", "--user", "--scope", "--collect",
+         "--property", f"CPUWeight={cpu}", "--property", f"IOWeight={io}",
+         "--", *command], check=False,
+    ).returncode
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    verbs = parser.add_subparsers(dest="verb", required=True)
+    reports = {"audit": audit, "hardware": hardware, "files": files, "identity": kernel_identity, "energy": energy}
+    for verb in reports:
+        command = verbs.add_parser(verb)
+        if verb == "hardware":
+            command.add_argument("--watch", action="store_true", help="Stream updated JSON reports.")
+        if verb == "identity":
+            command.add_argument("--name", action="store_true", help="Print only the kernel display name.")
+        if verb == "audit":
+            command.add_argument("--native", action="store_true", help="Use only the kernel display name.")
+    run = verbs.add_parser("run")
+    power_mode = run.add_mutually_exclusive_group()
+    power_mode.add_argument("--power-profile", choices=("auto", "power-saver", "performance"))
+    power_mode.add_argument(
+        "--performance", action="store_true",
+        help="Use higher workload weights and request a temporary performance power profile on AC.",
+    )
+    run.add_argument("profile", choices=PROFILES)
+    run.add_argument("command", nargs=argparse.REMAINDER)
+    # Minimal Velora images can install the two workload tools on their own.
+    if Path(__file__).resolve().with_name("guard.py").is_file():
+        guard = verbs.add_parser("guard")
+        guard.add_argument("--manifest", required=True)
+        guard.add_argument("--signature", required=True)
+        guard.add_argument("--trust-key", required=True)
+        guard.add_argument("command", nargs=argparse.REMAINDER)
+    opts = parser.parse_args()
+    try:
+        if opts.verb == "hardware" and opts.watch:
+            return watch_hardware()
+        if opts.verb == "identity" and opts.name:
+            print(kernel_identity()["name"])
+            return 0
+        if opts.verb in reports:
+            data = reports[opts.verb]()
+            if opts.verb == "audit" and opts.native:
+                del data["kernel"]
+            print(json.dumps({"schema": 1, "data": data}, indent=2))
+            return 0
+        command = opts.command[1:] if opts.command[:1] == ["--"] else opts.command
+        if opts.verb == "run":
+            return run_workload(opts.profile, opts.power_profile, command, performance=opts.performance)
+        if not command:
+            raise ValueError("Provide an application program after --")
+        from guard import launch
+
+        return launch(command[0], opts.manifest, opts.signature, opts.trust_key, command[1:])
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+        print(f"pulse: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

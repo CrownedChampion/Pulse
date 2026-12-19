@@ -1,0 +1,23 @@
+{
+  "sequence": 32,
+  "kernel_release": "6.12.74+deb13+1-amd64",
+  "kernel_sha256": "7cea037020729ded30667b7002bdadd24ced6e4f93456f62ad2a3922d56b7cc3",
+  "debian_image_deb_sha256": "e97eeeac3e2a2e361b2b8cf5a482650556cf277b61b4cb17169f6d12df5e1311",
+  "total_module_count": 4417,
+  "module_inventory_sha256": "3437d207ffee9c987f35eca5b9339bc81cdb31572bba157cb1ec9609af81fd85",
+  "early_loadable_count": 54,
+  "known_early_module_subset": [
+    "bochs",
+    "cqhci",
+    "crc32_generic",
+    "crc32_pclmul",
+    "drm_vram_helper",
+    "isofs",
+    "mmc_core",
+    "sdhci",
+    "sdhci_acpi",
+    "sdhci_pci",
+    "ufshcd_core",
+    "ufshcd_pci"
+  ]
+}

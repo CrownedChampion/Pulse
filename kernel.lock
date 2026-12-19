@@ -1,0 +1,13 @@
+kernel_base_version=6.12.122
+kernel_release=6.12.122+deb13-amd64
+kernel_package=linux-image-6.12.122+deb13-amd64
+kernel_package_version=6.12.122-1
+pulse_release=6.12.122-pulse-r3-amd64
+pulse_package_version=6.12.122-1+pulse3
+kernel_build_timestamp='2026-12-18 00:00:00 UTC'
+debian_signed_source_version=6.12.122+1
+archive=https://deb.debian.org/debian-security
+kernel_deb_url=https://deb.debian.org/debian-security/pool/updates/main/l/linux-signed-amd64/linux-image-6.12.122+deb13-amd64_6.12.122-1_amd64.deb
+kernel_deb_sha256=0a8bcdd2e6177a15a3226a1e0e51b9b2d1d7b8f7a4c803fbcf934534f94350f1
+vmlinuz_sha256=13ded5fca1b02fa7d147024193ada49840330bbd75383be2559ad0d68a49a04b
+config_sha256=16df549cbe0ee7192599493a86ca7606994888e5c10f71285ad2def4d744c6f8

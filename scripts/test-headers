@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# != 2 ]]; then
+    echo "Usage: $0 HEADERS_DEB UNSIGNED_TEST_MODULE_OUTPUT" >&2
+    exit 2
+fi
+repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
+headers=$(realpath "$1")
+output=$(realpath -m "$2")
+package=$(dpkg-deb -f "$headers" Package)
+release=${package#linux-headers-}
+temp=$(mktemp -d)
+trap 'rm -rf -- "$temp"' EXIT
+dpkg-deb -x "$headers" "$temp"
+mkdir "$temp/module"
+cp -- "$repo/tests/smoke-module.c" "$temp/module/smoke-module.c"
+printf '%s\n' 'obj-m := smoke-module.o' >"$temp/module/Makefile"
+make -C "$temp/usr/src/$package" M="$temp/module" modules
+module="$temp/module/smoke-module.ko"
+[[ "$(modinfo -F vermagic "$module")" == "$release "* ]]
+[[ -z "$(modinfo -F signer "$module")" ]]
+install -m 644 "$module" "$output"
+printf 'PASS external module build against %s\n' "$package"

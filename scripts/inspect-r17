@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# -gt 1 ]]; then
+    echo "Usage: $0 [PULSE_IMAGE_DEB]" >&2
+    exit 2
+fi
+release=$(uname -r)
+printf 'Running kernel %s\nArchitecture %s\n' "$release" "$(dpkg --print-architecture)"
+printf '\nInstalled kernel packages\n'
+dpkg-query -W -f='${db:Status-Abbrev} ${Package} ${Version}\n' 'linux-image-*' 2>/dev/null || true
+printf '\nRunning kernel digests\n'
+for item in "/boot/vmlinuz-$release" "/boot/config-$release"; do
+    if [[ -r "$item" ]]; then
+        sha256sum -- "$item"
+    fi
+done
+printf '\nRoot, boot and EFI mounts\n'
+for path in / /boot /boot/efi /efi; do
+    if [[ -d "$path" ]]; then
+        findmnt --target "$path" --noheadings --output TARGET,FSTYPE,SOURCE
+        df -h "$path"
+    fi
+done
+printf '\nFirmware boot state\n'
+if [[ -d /sys/firmware/efi ]]; then
+    if command -v mokutil >/dev/null; then
+        mokutil --sb-state || true
+    fi
+    if command -v bootctl >/dev/null; then
+        bootctl status --no-pager || true
+    fi
+else
+    printf 'UEFI variables unavailable\n'
+fi
+printf '\nDKMS\n'
+if command -v dkms >/dev/null; then
+    dkms status
+fi
+printf '\nKernel command line\n'
+cat /proc/cmdline
+printf '\nLoaded modules\n'
+cat /proc/modules
+
+if [[ $# == 1 ]]; then
+    package=$(dpkg-deb -f "$1" Package)
+    if [[ ! "$package" =~ ^linux-image-6\.12\.[0-9]+-pulse-(v1(-full)?|r[23])-amd64$ ]]; then
+        echo "Unexpected Pulse kernel package: $package" >&2
+        exit 1
+    fi
+    stage=$(mktemp -d)
+    trap 'rm -rf -- "$stage"' EXIT
+    dpkg-deb -x "$1" "$stage"
+    modules="$stage/usr/lib/modules/${package#linux-image-}"
+    printf '\nLoaded modules to review for candidate portability\n'
+    comm -23 \
+        <(awk '{ print $1 }' /proc/modules | LC_ALL=C sort -u) \
+        <({
+            cat "$modules/modules.builtin"
+            find "$modules/kernel" -type f
+        } | awk -F/ '{
+            name=$NF
+            sub(/\.ko(\..+)?$/, "", name)
+            if (name == $NF) next
+            gsub(/-/, "_", name)
+            print name
+        }' | LC_ALL=C sort -u)
+    printf 'Review this list for required in-tree and external modules before selecting the candidate.\n'
+fi

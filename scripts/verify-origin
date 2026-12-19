@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Check the signed Debian security snapshot independently of the local archives."""
+import hashlib
+import json
+import lzma
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+root = Path(__file__).resolve().parents[1]
+origin = root / "provenance"
+keyring = Path(sys.argv[1] if len(sys.argv) > 1 else "/usr/share/keyrings/debian-archive-keyring.gpg")
+signer = "5E04A1E3223A19A20706E20F9904613D4CCE68C6"
+
+
+def require(ok, message):
+    if not ok:
+        sys.exit(message)
+
+
+def field(block, key):
+    return re.search(r"^" + key + ": (.+)$", block, re.M)[1]
+
+
+def main():
+    release = origin / "InRelease"
+    sig = subprocess.run(["gpgv", "--keyring", str(keyring.resolve()), "--status-fd", "1", str(release)],
+                         capture_output=True, text=True)
+    # gpgv can see additional signatures from past release keys.
+    require(any(line.startswith("[GNUPG:] VALIDSIG ") and line.split()[-1] == signer
+                for line in sig.stdout.splitlines()), "Debian 13 security signature not verified")
+    text = release.read_text()
+    require(field(text, "Codename") == "trixie-security", "Unexpected Debian suite")
+    for path in ("main/binary-amd64/Packages.xz", "main/source/Sources.xz"):
+        index = origin / Path(path).name
+        data = index.read_bytes()
+        row = rf"^ {hashlib.sha256(data).hexdigest()}\s+{len(data)} {re.escape(path)}$"
+        require(re.search(row, text, re.M), "Index hash mismatch for " + path)
+    expected = json.loads((root / "inputs.json").read_text())
+    seen = {}
+    for record in lzma.open(origin / "Packages.xz", "rt").read().split("\n\n"):
+        if record.startswith("Package: linux-image-6.12.122+deb13-amd64\n"):
+            path = field(record, "Filename")
+            seen[Path(path).name] = ["debian-security/" + path, field(record, "SHA256")]
+    for record in lzma.open(origin / "Sources.xz", "rt").read().split("\n\n"):
+        if not record:
+            continue
+        if (field(record, "Package"), field(record, "Version")) not in (
+                ("linux", "6.12.122-1"), ("linux-signed-amd64", "6.12.122+1")):
+            continue
+        for digest, name in re.findall(r"^ ([a-f0-9]{64}) +\d+ +(\S+)$", record, re.M):
+            seen[name] = ["debian-security/" + field(record, "Directory") + "/" + name, digest]
+    require(len(seen) == 6 and seen == expected, "Input list differs from signed Debian indexes")
+    print("Debian kernel sources and reference package verified against snapshot", field(text, "Date"))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,33 @@
+#!/bin/sh
+set -eu
+
+if [ "${1:-}" = prereqs ]; then
+    printf '%s\n' zz-busybox
+    exit 0
+fi
+
+case "${version:-}" in
+    *-pulse-r[23]-amd64|*-pulse-v1-amd64|*-pulse-v1-full-amd64) ;;
+    *) exit 0 ;;
+esac
+
+staged="${DESTDIR:?}/bin/busybox"
+[ -f "$staged" ] && [ ! -L "$staged" ] || exit 0
+[ "${DESTDIR}/bin/sh" -ef "$staged" ] || exit 0
+[ ! "$staged" -ef /usr/bin/busybox ] || exit 0
+
+original=$("$staged" --help 2>&1 | head -n 1)
+case "$original" in
+    'BusyBox v1.37.0 (Debian 1:1.37.0-6+b9) multi-call binary.') ;;
+    *) exit 0 ;;
+esac
+
+applets=$("$staged" --list-long)
+for flavor in deb static; do
+    branded="/usr/lib/pulse/recovery/$flavor/busybox"
+    [ -x "$branded" ] || continue
+    [ "$("$branded" --list-long)" = "$applets" ] || continue
+    # Change the staged inode so every existing applet hard link sees the same binary.
+    cat "$branded" >"$staged"
+    exit 0
+done

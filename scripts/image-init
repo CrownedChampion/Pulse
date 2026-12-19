@@ -1,0 +1,79 @@
+#!/bin/busybox sh
+set -eu
+export PATH=/bin
+fail() {
+    echo "PULSE_SMOKE_FAIL $1"
+    poweroff -f
+    exit 1
+}
+
+[ "$(uname -r)" = "$(cat /pulse-release)" ] || fail release
+mount -t devtmpfs devtmpfs /dev || fail devtmpfs
+mount -t proc proc /proc || fail proc
+mount -t sysfs sysfs /sys || fail sysfs
+mount -t securityfs securityfs /sys/kernel/security || fail securityfs
+mount -t cgroup2 cgroup2 /cgroup || fail cgroup2
+for controller in cpu io memory pids; do
+    grep -qw "$controller" /cgroup/cgroup.controllers || fail "$controller"
+done
+lsms="$(cat /sys/kernel/security/lsm)"
+for lsm in landlock apparmor lockdown; do
+    case ",$lsms," in
+        *,"$lsm",*) ;;
+        *) fail "$lsm" ;;
+    esac
+done
+[ -r /proc/pressure/cpu ] || fail psi
+[ -r /sys/devices/system/cpu/vulnerabilities/spectre_v2 ] || fail mitigation-report
+grep -qx Y /sys/module/module/parameters/sig_enforce || fail module-sig-enforce
+if [ -f /pulse-secure-boot ]; then
+    grep -Eq '\[(integrity|confidentiality)\]' /sys/kernel/security/lockdown || fail secure-boot-lockdown
+    echo "PULSE_SECURE_BOOT_PASS"
+fi
+if [ -f /unsigned-test.ko ]; then
+    if diagnostic=$(insmod /unsigned-test.ko 2>&1); then
+        fail unsigned-module-loaded
+    fi
+    echo "$diagnostic" | grep -Eq 'Required key not available|Key was rejected by service' ||
+        fail unsigned-module-unexpected-error
+    echo "PULSE_UNSIGNED_MODULE_REJECTED"
+fi
+if [ -x /bin/isolation-probe ]; then
+    /bin/isolation-probe || fail isolation-policy
+fi
+
+while IFS= read -r module; do
+    insmod "/modules/$module.ko" || fail "$module"
+done </storage-order
+tries=0
+device="$(cat /pulse-root-device)"
+while [ ! -b "$device" ] && [ "$tries" -lt 200 ]; do
+    sleep 0.05
+    tries=$((tries + 1))
+done
+[ -b "$device" ] || fail storage-device
+case "$device" in
+    /dev/vd?)
+        driver_link="/sys/class/block/${device##*/}/device/driver"
+        driver_name=virtio_blk
+        ;;
+    /dev/nvme0n1)
+        driver_link=/sys/class/nvme/nvme0/device/driver
+        driver_name=nvme
+        ;;
+    *) fail storage-device-name ;;
+esac
+driver="$(/bin/busybox readlink "$driver_link")" || fail storage-driver-binding
+[ "${driver##*/}" = "$driver_name" ] || fail storage-driver-name
+read -r uptime idle </proc/uptime
+echo "PULSE_DEVICE_SECONDS $uptime"
+while IFS= read -r module; do
+    insmod "/modules/$module.ko" || fail "$module"
+done </load-order
+mount -t "$(cat /pulse-fs)" -o ro "$device" /newroot || fail root-mount
+[ -r /newroot/etc/pulse-release ] || fail root-content
+[ "$(cat /newroot/etc/pulse-release)" = "$(uname -r)" ] || fail root-content
+mount -o move /dev /newroot/dev || fail move-dev
+mount -o move /proc /newroot/proc || fail move-proc
+mount -o move /sys /newroot/sys || fail move-sys
+exec switch_root /newroot /sbin/init
